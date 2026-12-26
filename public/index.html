@@ -15,7 +15,7 @@
       <span class="mark">गरुड</span>
       <div>
         <h1>Garuda Purana GPT</h1>
-        <p class="sub">Scripture-grounded answers · quoted and cited · honest when the text is silent</p>
+        <p class="sub">Cited scripture answers · assistant-style replies · never an invented verse</p>
       </div>
     </div>
     <div class="langbar" role="group" aria-label="Answer language">
@@ -58,9 +58,9 @@
   <h2>How this works</h2>
   <ol>
     <li><strong>Corpus.</strong> The Garuda Purana (Sāroddhāra), translated by Ernest Wood and S. V. Subrahmanyam, 1911 — public domain. 16 chapters, 651 verses, split into 304 passages that keep their chapter and verse numbers.</li>
-    <li><strong>Retrieval.</strong> Each passage was embedded at build time with the <code>all-MiniLM-L6-v2</code> sentence-embedding model (384-dim, int8-quantised). Your question is embedded by the same model, running in this browser, and the nearest passages are selected by cosine similarity.</li>
-    <li><strong>Guardrail.</strong> If the best passage scores below the relevance threshold, the app refuses without calling a language model at all. Above it, the model is still instructed to refuse if the passages do not answer the question.</li>
-    <li><strong>Generation.</strong> The retrieved passages are the only context the language model gets. It must quote them and cite them by chapter and verse.</li>
+    <li><strong>Hybrid retrieval.</strong> Every passage was embedded at build time with the <code>all-MiniLM-L6-v2</code> sentence-embedding model (384-dim, int8-quantised); your question is embedded by the same model running in this browser and ranked by cosine similarity. A BM25 keyword ranking over the same passages runs alongside it, and the two rankings are fused, so exact verse references and rare names are found as well as meaning.</li>
+    <li><strong>Grounding test.</strong> If the question scores below the relevance threshold — or the retrieved passages do not actually answer it — the app says so and answers generally, labelled "not from the Purana". A scripture answer is only given when the passages support it.</li>
+    <li><strong>Generation.</strong> The retrieved passages are the only context the language model gets for a scripture answer. It must quote them and cite them by chapter and verse. A general answer carries no citation, no verse and a visible label.</li>
     <li><strong>Multilingual.</strong> Telugu and Hindi questions are translated to English for retrieval, then answered in the question's language with the English source quoted.</li>
   </ol>
   <p class="muted">Not affiliated with any temple, publisher or institution. A reading aid over one public-domain translation, not a substitute for the Sanskrit text or a teacher.</p>
