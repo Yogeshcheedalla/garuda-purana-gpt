@@ -3,3 +3,4 @@ model/
 .vercel
 .DS_Store
 *.log
+.env*

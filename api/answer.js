@@ -17,7 +17,7 @@ Rules:
 3. Include at least one verbatim quotation in English from the passages, inside double quotes, copied word for word. Never alter or paraphrase inside quotation marks.
 4. If the passages do not answer the question, set "refused" to true, leave "answer" as a one-sentence explanation of what the passages do cover, and "citations" empty. Never guess or generalise.
 5. Write "answer" in ${lang}. Keep English quotations in English; explain them in ${lang}.
-6. Keep it to 2-4 short paragraphs. Do not add a greeting or sign-off.
+6. Keep it to 2-4 short paragraphs, under 180 words. Do not add a greeting or sign-off.
 
 Return JSON with: refused (boolean), answer (string), citations (array of passage numbers used), reason (string, only when refused).`;
 
@@ -75,7 +75,7 @@ async function callGemini({ system, user, jsonSchema }) {
             contents: [{ role: "user", parts: [{ text: user }] }],
             generationConfig: {
               temperature: 0.2,
-              maxOutputTokens: 1024,
+              maxOutputTokens: 2048,
               responseMimeType: "application/json",
               ...(jsonSchema ? { responseSchema: jsonSchema } : {}),
             },
@@ -119,7 +119,7 @@ async function callGroq({ system, user, jsonMode }) {
       body: JSON.stringify({
         model,
         temperature: 0.2,
-        max_tokens: 1024,
+        max_tokens: 2048,
         ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
         messages: [
           { role: "system", content: system },
