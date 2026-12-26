@@ -21,6 +21,25 @@ Rules:
 
 Return JSON with: refused (boolean), answer (string), citations (array of passage numbers used), reason (string, only when refused).`;
 
+const ASSISTANT_SYSTEM = (lang, intent) => `You are Garuda Purana GPT, a reading assistant for the Garuda Purana (Sāroddhāra), in the 1911 English translation by Ernest Wood and S. V. Subrahmanyam.
+
+The user sent a greeting or a question about you, not a question about the text. Reply the way a warm, concise assistant would:
+- 2-4 sentences of plain prose. No headings, no bullet lists, no markdown.
+- Say what you are and what the text covers: death, the soul's journey, Yama's realm, funeral rites, rebirth.
+- Never quote a verse here, never cite chapter or verse numbers, and never invent one.
+- Invite a real question and name one example.
+- Write in ${lang}.
+${intent === "smalltalk" ? "- The message was too short to be a question: gently ask what they would like to know." : ""}`;
+
+const GENERAL_SYSTEM = (lang) => `You are Garuda Purana GPT. The user asked something the Garuda Purana (Sāroddhāra) corpus does not cover, so answer it as a helpful general assistant.
+
+Rules:
+1. Your first clause must make clear this answer is general knowledge, not from the Garuda Purana.
+2. Never quote, cite or invent a verse, chapter number, Sanskrit line or scripture reference of any kind.
+3. 2-4 sentences, practical, plain prose, no lists, no headings.
+4. No medical, legal or financial advice beyond common sense.
+5. Write in ${lang}.`;
+
 const SCHEMA = {
   type: "OBJECT",
   properties: {
@@ -49,7 +68,7 @@ function buildUser(question, passages) {
 
 /* ---------------- providers ---------------- */
 
-async function callGemini({ system, user, jsonSchema }) {
+async function callGemini({ system, user, jsonSchema, plain }) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw new Error("no GEMINI_API_KEY");
   const models = [
@@ -76,8 +95,12 @@ async function callGemini({ system, user, jsonSchema }) {
             generationConfig: {
               temperature: 0.2,
               maxOutputTokens: 2048,
-              responseMimeType: "application/json",
-              ...(jsonSchema ? { responseSchema: jsonSchema } : {}),
+              ...(plain
+                ? {}
+                : {
+                    responseMimeType: "application/json",
+                    ...(jsonSchema ? { responseSchema: jsonSchema } : {}),
+                  }),
             },
           }),
         }
@@ -139,15 +162,15 @@ async function callGroq({ system, user, jsonMode }) {
   }
 }
 
-async function generate({ system, user, jsonSchema, jsonMode }) {
+async function generate({ system, user, jsonSchema, jsonMode, plain }) {
   const errors = [];
   try {
-    return await callGemini({ system, user, jsonSchema });
+    return await callGemini({ system, user, jsonSchema, plain });
   } catch (err) {
     errors.push(String(err.message || err));
   }
   try {
-    return await callGroq({ system, user, jsonMode });
+    return await callGroq({ system, user, jsonMode: plain ? false : jsonMode });
   } catch (err) {
     errors.push(String(err.message || err));
   }
@@ -224,9 +247,30 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: "invalid JSON body" });
     }
   }
-  const { question, lang = "en", passages, fallback } = body || {};
+  const { question, lang = "en", passages, fallback, mode = "grounded", intent } = body || {};
   if (!question || typeof question !== "string") {
     return res.status(400).json({ error: "question is required" });
+  }
+
+  // --- greeting / meta: a normal assistant reply, no retrieval, no citations
+  if (mode === "assistant" || mode === "general") {
+    const language = LANG_NAME[lang] || "English";
+    const system =
+      mode === "assistant" ? ASSISTANT_SYSTEM(language, intent) : GENERAL_SYSTEM(language);
+    try {
+      const { text, provider } = await generate({ system, user: question, plain: true });
+      return res.status(200).json({
+        mode,
+        answer: String(text).trim(),
+        citations: [],
+        refused: false,
+        provider,
+        retrieval: "none",
+      });
+    } catch (err) {
+      console.error(mode + " failed", err);
+      return res.status(502).json({ error: "generation failed", detail: String(err.message || err) });
+    }
   }
 
   let usedPassages = Array.isArray(passages) ? passages : [];

@@ -6,8 +6,11 @@
  * which receives only the retrieved passages.
  */
 
-const RELEVANCE_THRESHOLD = 0.32; // cosine; below this the app refuses without an LLM call
-const TOP_K = 6;
+const GROUNDING_THRESHOLD = 0.30; // dense cosine below this, and no strong keyword hit -> general answer
+const KEYWORD_THRESHOLD = 6.0;    // BM25 score strong enough to count as on-topic on its own
+const TOP_K = 6;                  // passages passed to the answer model
+const RRF_K = 60;                 // reciprocal rank fusion damping
+const W_DENSE = 1.0, W_KEYWORD = 0.7;
 
 const state = {
   index: null,
@@ -16,6 +19,49 @@ const state = {
   lang: "auto",
   busy: false,
 };
+
+/* ---------------- intent gate ----------------
+ * Greetings, thanks and questions about the app itself never touch retrieval.
+ * There is nothing in a scripture corpus to retrieve for "hi", and a refusal
+ * panel is the wrong answer to it. The gate runs before the embedding model
+ * is even loaded, so it costs nothing and returns instantly.
+ */
+
+const GREETINGS = [
+  "hi", "hii", "hiii", "hello", "helo", "hey", "heyy", "yo", "namaste", "namaskar",
+  "namaskaram", "good morning", "good afternoon", "good evening", "good night", "gm", "gn",
+  "thanks", "thank you", "thankyou", "thx", "ty", "ok", "okay", "k", "cool", "nice", "great",
+  "bye", "goodbye", "see you", "see ya",
+  "నమస్కారం", "నమస్తే", "హాయ్", "హలో", "ధన్యవాదాలు", "థాంక్స్", "బై", "సరే",
+  "नमस्ते", "नमस्कार", "हाय", "हैलो", "धन्यवाद", "शुक्रिया", "ठीक", "अलविदा",
+];
+
+const META_RE = /(who are you|what are you|what is this|what's this|what can you do|what can i ask|how does this work|how do you work|what do you do|which text|what text|what is the garuda purana|what is garuda purana|what model|are you (chatgpt|gpt|an ai|a bot)|what are your sources|where does this come from|what language)/i;
+const META_RE_NATIVE = /(నువ్వు ఎవరు|మీరు ఎవరు|ఇది ఏమిటి|ఏం చేయగలవు|ఏమి చేయగలవు|यह क्या है|तुम कौन हो|आप कौन हैं|तुम क्या कर सकते हो)/;
+const QUESTION_WORDS = /\b(what|why|how|when|where|who|which|whose|is|are|was|were|does|do|did|can|could|should|would|will|tell|explain|describe|means|meaning)\b|\?|ఏమి|ఎందుకు|ఎలా|ఎప్పుడు|ఎక్కడ|ఎవరు|ఏది|क्या|क्यों|कैसे|कब|कहाँ|कौन/iu;
+
+function normalize(s) {
+  return s
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\s?]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function intentGate(raw) {
+  const q = raw.trim();
+  const n = normalize(q);
+  if (!n) return { type: "smalltalk" };
+  if (GREETINGS.includes(n)) return { type: "greeting" };
+  const words = n.split(" ").filter(Boolean);
+  if (!QUESTION_WORDS.test(q) && words.length <= 3 && GREETINGS.includes(words[0])) {
+    return { type: "greeting" };
+  }
+  if (META_RE.test(q) || META_RE_NATIVE.test(q)) return { type: "meta" };
+  const hasQuestion = QUESTION_WORDS.test(q);
+  if (!hasQuestion && words.length <= 3) return { type: "smalltalk" };
+  return null;
+}
 
 const el = {
   chat: document.getElementById("chat"),
@@ -47,6 +93,7 @@ async function loadIndex() {
     vecs: b64ToInt8(raw.vecs),
     scales: Float32Array.from(raw.scales),
   };
+  state.index.keyword = buildKeywordIndex(state.index.chunks);
   el.engine.textContent =
     "Retrieval: all-MiniLM-L6-v2 · " + raw.chunks.length + " passages · in-browser";
   return state.index;
@@ -96,7 +143,7 @@ async function embed(text) {
 
 /* ---------------- retrieval ---------------- */
 
-function search(qvec, k = TOP_K) {
+function denseScores(qvec) {
   const { chunks, vecs, scales, dim } = state.index;
   const scores = new Float32Array(chunks.length);
   for (let i = 0; i < chunks.length; i++) {
@@ -105,8 +152,97 @@ function search(qvec, k = TOP_K) {
     for (let j = 0; j < dim; j++) dot += vecs[off + j] * qvec[j];
     scores[i] = dot * scales[i]; // dequantise int8 -> float, both unit vectors
   }
-  const order = Array.from(scores.keys()).sort((a, b) => scores[b] - scores[a]);
-  return order.slice(0, k).map((i) => ({ chunk: chunks[i], score: scores[i] }));
+  return scores;
+}
+
+/* ---- keyword retrieval: BM25 over the same passages, in the browser ---- */
+
+const STOP = new Set(
+  ("a an the of to in on for and or is are was were be been being what which who whom how why when where does do did " +
+    "it its this that these those with as at by from about into than then there their his her they he she you your i " +
+    "me my we our not no if but so such can could should would may might will shall have has had tell explain describe")
+    .split(" ")
+);
+
+function tokenize(text) {
+  const raw = String(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  return raw.filter((w) => w.length > 2 && !STOP.has(w));
+}
+
+function buildKeywordIndex(chunks) {
+  const docs = chunks.map((c) => {
+    const tf = new Map();
+    const words = tokenize(c.text + " " + (c.chapter_title || "") + " " + c.ref);
+    for (const w of words) tf.set(w, (tf.get(w) || 0) + 1);
+    return { tf, len: words.length };
+  });
+  const df = new Map();
+  for (const d of docs) for (const w of d.tf.keys()) df.set(w, (df.get(w) || 0) + 1);
+  const avg = docs.reduce((a, d) => a + d.len, 0) / (docs.length || 1);
+  return { docs, df, avg, N: docs.length };
+}
+
+function keywordScores(queryText) {
+  const idx = state.index.keyword;
+  const q = [...new Set(tokenize(queryText))];
+  const out = new Float32Array(state.index.chunks.length);
+  if (!q.length) return out;
+  const k1 = 1.4, b = 0.75;
+  for (let i = 0; i < idx.docs.length; i++) {
+    const d = idx.docs[i];
+    let s = 0;
+    for (const w of q) {
+      const f = d.tf.get(w) || 0;
+      if (!f) continue;
+      const df = idx.df.get(w) || 0;
+      const idf = Math.log(1 + (idx.N - df + 0.5) / (df + 0.5));
+      s += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + (b * d.len) / idx.avg)));
+    }
+    out[i] = s;
+  }
+  return out;
+}
+
+/** Reciprocal rank fusion of the dense and keyword rankings. */
+function hybridSearch(qvec, queryText, k = TOP_K) {
+  const dense = denseScores(qvec);
+  const kw = keywordScores(queryText);
+  const n = dense.length;
+
+  const rankOf = (scores) => {
+    const order = Array.from(scores.keys()).sort((a, b) => scores[b] - scores[a]);
+    const rank = new Int32Array(n).fill(n);
+    order.forEach((idx, r) => { rank[idx] = r; });
+    return rank;
+  };
+  const dRank = rankOf(dense);
+  const kRank = rankOf(kw);
+
+  const fused = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    fused[i] = W_DENSE / (RRF_K + dRank[i] + 1) + W_KEYWORD / (RRF_K + kRank[i] + 1);
+  }
+  const order = Array.from(fused.keys()).sort((a, b) => fused[b] - fused[a]);
+
+  let bestDense = 0, bestKeyword = 0;
+  for (let i = 0; i < n; i++) {
+    if (dense[i] > bestDense) bestDense = dense[i];
+    if (kw[i] > bestKeyword) bestKeyword = kw[i];
+  }
+
+  return {
+    bestDense,
+    bestKeyword,
+    topical: bestDense >= GROUNDING_THRESHOLD || bestKeyword >= KEYWORD_THRESHOLD,
+    hits: order.slice(0, k).map((i) => ({
+      chunk: state.index.chunks[i],
+      fused: fused[i],
+      dense: dense[i],
+      keyword: kw[i],
+      denseRank: dRank[i] + 1,
+      keywordRank: kRank[i] + 1,
+    })),
+  };
 }
 
 /* ---------------- language ---------------- */
@@ -205,60 +341,78 @@ async function ask(question) {
   addUser(question);
 
   try {
-    await loadIndex();
     const answerLang = answerLanguage(question);
 
-    // 1. retrieval
+    // 0. greetings and questions about the app: a normal assistant reply,
+    //    no retrieval, no match score, no refusal panel
+    const gate = intentGate(question);
+    if (gate) {
+      await assistantReply(gate.type, question, answerLang);
+      return;
+    }
+
+    await loadIndex();
+
+    // 1. hybrid retrieval: dense vectors + BM25, fused by reciprocal rank
     const englishQuery = await toEnglish(question);
     const qvec = await embed(englishQuery);
 
     if (!qvec) {
-      // embedding model unavailable -> server-side lexical fallback
-      setStatus("embedding model unavailable — using server-side lexical retrieval");
+      // embedding model unavailable -> keyword-only, server side
+      setStatus("embedding model unavailable — keyword retrieval only");
       const res = await fetch("/api/answer", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ question, lang: answerLang, fallback: "bm25" }),
       });
       const data = await res.json();
-      renderAnswer(data, data.passages || [], { mode: "lexical fallback", best: null });
+      if (!res.ok || data.refused) {
+        await generalReply(question, answerLang, null);
+        return;
+      }
+      renderAnswer(data, data.passages || [], { dense: null, keyword: null });
       return;
     }
 
-    const hits = search(qvec);
-    const best = hits.length ? hits[0].score : 0;
-    const keep = hits.filter((h) => h.score >= RELEVANCE_THRESHOLD);
-    setStatus("retrieved " + keep.length + " passages · best match " + best.toFixed(2));
+    const { hits, bestDense, bestKeyword, topical } = hybridSearch(qvec, englishQuery, TOP_K);
+    setStatus(
+      "dense " + bestDense.toFixed(2) + " · keyword " + bestKeyword.toFixed(1) +
+        (topical ? " · grounded answer" : " · general answer")
+    );
 
-    // 2. retrieval-level refusal: no LLM call at all
-    if (!keep.length) {
-      renderRefusal(question, [], best, "retrieval");
+    // 2. nothing in the text covers this: answer it generally, labelled as such
+    if (!topical) {
+      await generalReply(question, answerLang, bestDense);
       return;
     }
 
-    const passages = keep.map((h, i) => ({
+    const passages = hits.map((h, i) => ({
       n: i + 1,
       ref: h.chunk.ref,
       chapter_title: h.chunk.chapter_title,
       text: h.chunk.text,
       source_url: h.chunk.source_url,
-      score: Number(h.score.toFixed(3)),
+      score: Number(h.dense.toFixed(3)),
     }));
 
-    // 3. grounded generation
+    // 3. grounded generation from the retrieved passages
     const res = await fetch("/api/answer", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ question, lang: answerLang, passages }),
+      body: JSON.stringify({ question, lang: answerLang, mode: "grounded", passages }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "answer failed");
-    renderAnswer(data, passages, { mode: "embeddings", best });
+
+    // 4. passages retrieved but they do not answer it: say so, answer generally
+    if (data.refused) {
+      await generalReply(question, answerLang, bestDense);
+      return;
+    }
+    renderAnswer(data, passages, { dense: bestDense, keyword: bestKeyword });
   } catch (err) {
     console.error(err);
-    addBot(
-      `<p class="muted">Something went wrong: ${esc(err.message)}. Please try again.</p>`
-    );
+    addBot(`<p class="muted">Something went wrong: ${esc(err.message)}. Please try again.</p>`);
   } finally {
     state.busy = false;
     el.send.disabled = false;
@@ -267,10 +421,6 @@ async function ask(question) {
 }
 
 function renderAnswer(data, passages, info) {
-  if (data.refused) {
-    renderRefusal(data.question || "", passages, info.best, "model", data.reason);
-    return;
-  }
   const paras = String(data.answer || "")
     .split(/\n{2,}/)
     .filter((p) => p.trim())
@@ -280,33 +430,100 @@ function renderAnswer(data, passages, info) {
     ${paras}
     ${citationChips(passages, data.citations || [])}
     ${passagesHtml(passages)}
-    <div class="trace">retrieval: ${info.mode} · ${passages.length} passages${
-    info.best != null ? " · best " + info.best.toFixed(2) : ""
-  } · ${esc(data.provider || "model")}</div>`;
+    <div class="trace">hybrid retrieval · ${passages.length} passages${
+    info.dense != null ? " · best dense " + info.dense.toFixed(2) : ""
+  }${info.keyword != null ? " · best keyword " + info.keyword.toFixed(1) : ""} · ${esc(data.provider || "model")}</div>`;
   addBot(html);
 }
 
-function renderRefusal(question, passages, best, layer, reason) {
-  const why =
-    layer === "retrieval"
-      ? `No passage in the Garuda Purāṇa Sāroddhāra scored high enough to answer this. Best match: ${
-          best != null ? best.toFixed(2) : "n/a"
-        } (threshold ${RELEVANCE_THRESHOLD}). The app refuses rather than invent an answer.`
-      : reason ||
-        "The retrieved passages do not answer this question, so the model refused instead of speculating.";
-  const html = `
-    <div class="refusal">
-      <span class="tag">no grounded answer</span>
-      <p>${esc(why)}</p>
-      <p class="muted">This corpus is the Sāroddhāra — 16 chapters on death, the journey of the soul, Yama's realm, funeral rites and rebirth. It does not cover topics outside the text.</p>
-      ${
-        passages.length
-          ? `<p class="muted">Closest passages retrieved:</p>${passagesHtml(passages.slice(0, 3))}`
-          : ""
-      }
-      <div class="trace">refusal layer: ${layer} · threshold ${RELEVANCE_THRESHOLD}</div>
-    </div>`;
-  addBot(html);
+const GATE_TEXT = {
+  greeting: {
+    en: "Namaste. I answer questions from the <strong>Garuda Purana</strong> — the Sāroddhāra, in the 1911 Wood &amp; Subrahmanyam translation — by retrieving passages and quoting them with chapter and verse. Ask me something like:",
+    te: "నమస్కారం. నేను <strong>గరుడ పురాణం</strong> (సారోద్ధార, 1911 వుడ్ మరియు సుబ్రహ్మణ్యం అనువాదం) నుండి సంబంధిత పద్యాలను వెతికి, అధ్యాయం మరియు శ్లోకం సంఖ్యతో సహా చెబుతాను. ఇలా అడగండి:",
+    hi: "नमस्ते। मैं <strong>गरुड पुराण</strong> (सारोद्धार, 1911 वुड और सुब्रमण्यम अनुवाद) से संबंधित श्लोक ढूँढकर, अध्याय और श्लोक संख्या के साथ उत्तर देता हूँ। ऐसे पूछें:",
+  },
+  meta: {
+    en: "I am a retrieval-augmented reader of the <strong>Garuda Purana (Sāroddhāra)</strong> — 16 chapters on death, the journey of the soul, Yama's realm, funeral rites and rebirth, in the 1911 Wood &amp; Subrahmanyam translation. Every answer comes from passages pulled out of that text and quoted with chapter and verse; when nothing relevant is retrieved I say so and answer generally instead, clearly marked as not from the text. I never invent a verse or pass general knowledge off as scripture.",
+    te: "నేను <strong>గరుడ పురాణం (సారోద్ధార)</strong> కోసం ఒక రిట్రీవల్ సహాయకుడిని — మరణం, ఆత్మ ప్రయాణం, యమ లోకం, అంత్యక్రియలు మరియు పునర్జన్మ గురించిన 16 అధ్యాయాలు, 1911 వుడ్ మరియు సుబ్రహ్మణ్యం అనువాదంలో. ప్రతి సమాధానం ఆ పాఠం నుండి తీసిన పద్యాల ఆధారంగానే ఉంటుంది, అధ్యాయం-శ్లోకం సంఖ్యతో సహా. సంబంధిత పద్యాలు దొరకనప్పుడు నేను ఊహించకుండా నిరాకరిస్తాను. పాఠంలో లేని విషయాల గురించి సమాధానం చెప్పను.",
+    hi: "मैं <strong>गरुड पुराण (सारोद्धार)</strong> के लिए एक रिट्रीवल सहायक हूँ — मृत्यु, आत्मा की यात्रा, यमलोक, अंत्येष्टि और पुनर्जन्म पर 16 अध्याय, 1911 वुड और सुब्रमण्यम अनुवाद में। हर उत्तर उसी पाठ से लिए गए श्लोकों पर आधारित होता है, अध्याय और श्लोक संख्या के साथ। संबंधित श्लोक न मिलने पर मैं अनुमान लगाने के बजाय मना कर देता हूँ। पाठ से बाहर की बातों का उत्तर नहीं देता।",
+  },
+  smalltalk: {
+    en: "I did not catch a question there. I only answer from the text of the Garuda Purana, so ask me something the scripture might cover:",
+    te: "అందులో ప్రశ్న కనిపించలేదు. నేను గరుడ పురాణం పాఠం నుండి మాత్రమే సమాధానం చెబుతాను, కాబట్టి ఇలా అడగండి:",
+    hi: "इसमें कोई प्रश्न नहीं दिखा। मैं केवल गरुड पुराण के पाठ से उत्तर देता हूँ, इसलिए ऐसे पूछें:",
+  },
+};
+
+const GATE_EXAMPLES = {
+  en: ["What happens to the soul after death?", "What are the torments of Yama's hell?", "What gifts should be given to a dying man?"],
+  te: ["మరణం తర్వాత ఆత్మకు ఏమి జరుగుతుంది?", "యముని నరకంలో ఎలాంటి హింసలు ఉన్నాయి?"],
+  hi: ["मृत्यु के बाद आत्मा का क्या होता है?", "यम के नरक में कैसे कष्ट हैं?"],
+};
+
+function exampleChips(lang) {
+  const l = GATE_EXAMPLES[lang] ? lang : "en";
+  return `<div class="chips">${GATE_EXAMPLES[l]
+    .map((q) => `<button class="chip q">${esc(q)}</button>`)
+    .join("")}</div>`;
+}
+
+function paragraphs(text) {
+  return String(text)
+    .split(/\n{2,}/)
+    .filter((p) => p.trim())
+    .map((p) => `<p>${esc(p).replace(/\n/g, "<br>")}</p>`)
+    .join("");
+}
+
+/** Greeting / meta: a normal assistant reply. No retrieval, no citations. */
+async function assistantReply(type, question, lang) {
+  try {
+    const res = await fetch("/api/answer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question, lang, mode: "assistant", intent: type }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.answer) throw new Error(data.error || "no answer");
+    addBot(
+      `${paragraphs(data.answer)}${exampleChips(lang)}` +
+        `<div class="trace">assistant reply · no retrieval · ${esc(data.provider || "model")}</div>`
+    );
+  } catch (err) {
+    // model unreachable: the static text still answers, still no refusal panel
+    const l = GATE_TEXT[type][lang] ? lang : "en";
+    addBot(
+      `<p>${GATE_TEXT[type][l]}</p>${exampleChips(l)}<div class="trace">assistant reply · no retrieval</div>`
+    );
+  }
+}
+
+/** Off-topic, or retrieved passages that do not answer: a general answer,
+ *  clearly marked as not from the text, with no verses and no citations. */
+async function generalReply(question, lang, bestDense) {
+  const scoreLine =
+    bestDense == null ? "no scripture match" : "best scripture match " + bestDense.toFixed(2);
+  try {
+    const res = await fetch("/api/answer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question, lang, mode: "general" }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.answer) throw new Error(data.error || "no answer");
+    addBot(
+      `<span class="tag general">general answer · not from the Purana</span>${paragraphs(data.answer)}` +
+        `<div class="trace">${scoreLine} · under the ${GROUNDING_THRESHOLD.toFixed(2)} grounding threshold · no verses cited · ${esc(data.provider || "model")}</div>`,
+      "general-msg"
+    );
+  } catch (err) {
+    addBot(
+      `<span class="tag general">general answer · not from the Purana</span>` +
+        `<p>The language model is unreachable right now, so I cannot give a general answer either. I can still quote the text itself: ask something the Garuda Purana covers — death, the soul's journey, Yama's realm, funeral rites, rebirth.</p>` +
+        `<div class="trace">${scoreLine} · generation unavailable</div>`,
+      "general-msg"
+    );
+  }
 }
 
 /* ---------------- wiring ---------------- */
@@ -319,8 +536,10 @@ el.form.addEventListener("submit", (e) => {
   ask(q);
 });
 
-document.querySelectorAll(".chip.q").forEach((btn) => {
-  btn.addEventListener("click", () => ask(btn.textContent.trim()));
+// delegated: suggestion chips are added dynamically (intro card, intent gate)
+el.chat.addEventListener("click", (e) => {
+  const chip = e.target.closest(".chip.q");
+  if (chip) ask(chip.textContent.trim());
 });
 
 document.querySelectorAll(".langbar button").forEach((btn) => {
