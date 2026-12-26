@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Garuda Purana GPT — scripture-grounded answers</title>
+<meta name="description" content="Ask the Garuda Purana (Saroddhara, 1911 translation). Answers are retrieved from the text, quoted, and cited by chapter and verse — or refused when the text does not cover the question." />
+<link rel="stylesheet" href="/styles.css" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🪶</text></svg>" />
+</head>
+<body>
+<div class="shell">
+  <header class="head">
+    <div class="brand">
+      <span class="mark">गरुड</span>
+      <div>
+        <h1>Garuda Purana GPT</h1>
+        <p class="sub">Scripture-grounded answers · quoted and cited · refuses when the text is silent</p>
+      </div>
+    </div>
+    <div class="langbar" role="group" aria-label="Answer language">
+      <button data-lang="auto" class="on">Auto</button>
+      <button data-lang="en">English</button>
+      <button data-lang="te">తెలుగు</button>
+      <button data-lang="hi">हिन्दी</button>
+    </div>
+  </header>
+
+  <main id="chat" class="chat" aria-live="polite">
+    <div class="msg bot intro-card">
+      <div class="bubble">
+        <p><strong>Ask about the Garuda Purana</strong> — the Sāroddhāra, in the 1911 translation by Ernest Wood and S. V. Subrahmanyam.</p>
+        <p class="muted">Every answer is built from passages retrieved out of the text and cites them by chapter and verse. If nothing relevant is retrieved, it says so instead of inventing an answer.</p>
+        <div class="chips">
+          <button class="chip q">What happens to the soul after death?</button>
+          <button class="chip q">What are the torments of Yama's hell?</button>
+          <button class="chip q">What gifts should be given to a dying man?</button>
+          <button class="chip q" lang="te">మరణం తర్వాత ఆత్మకు ఏమి జరుగుతుంది?</button>
+          <button class="chip q">What does the Purana say about Bitcoin?</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <form id="ask" class="composer">
+    <input id="q" type="text" placeholder="Ask the Garuda Purana…" autocomplete="off" aria-label="Your question" />
+    <button id="send" type="submit" aria-label="Send">Ask</button>
+  </form>
+  <div id="status" class="status"></div>
+
+  <footer class="foot">
+    <span id="engine">Retrieval: all-MiniLM-L6-v2 embeddings over 304 passages · in-browser</span>
+    <a href="#about" id="aboutlink">How it works</a>
+  </footer>
+</div>
+
+<dialog id="about">
+  <h2>How this works</h2>
+  <ol>
+    <li><strong>Corpus.</strong> The Garuda Purana (Sāroddhāra), translated by Ernest Wood and S. V. Subrahmanyam, 1911 — public domain. 16 chapters, 651 verses, split into 304 passages that keep their chapter and verse numbers.</li>
+    <li><strong>Retrieval.</strong> Each passage was embedded at build time with the <code>all-MiniLM-L6-v2</code> sentence-embedding model (384-dim, int8-quantised). Your question is embedded by the same model, running in this browser, and the nearest passages are selected by cosine similarity.</li>
+    <li><strong>Guardrail.</strong> If the best passage scores below the relevance threshold, the app refuses without calling a language model at all. Above it, the model is still instructed to refuse if the passages do not answer the question.</li>
+    <li><strong>Generation.</strong> The retrieved passages are the only context the language model gets. It must quote them and cite them by chapter and verse.</li>
+    <li><strong>Multilingual.</strong> Telugu and Hindi questions are translated to English for retrieval, then answered in the question's language with the English source quoted.</li>
+  </ol>
+  <p class="muted">Not affiliated with any temple, publisher or institution. A reading aid over one public-domain translation, not a substitute for the Sanskrit text or a teacher.</p>
+  <button id="closeabout">Close</button>
+</dialog>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

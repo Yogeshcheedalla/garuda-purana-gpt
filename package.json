@@ -1,0 +1,12 @@
+{
+  "name": "garuda-purana-gpt",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "RAG assistant over the Garuda Purana (Saroddhara, 1911) — retrieval, grounded answers with citations, and a working refusal path.",
+  "scripts": {
+    "ingest": "python3 ingest/parse.py && python3 ingest/build_index.py",
+    "dev": "npx serve public"
+  },
+  "license": "MIT"
+}
