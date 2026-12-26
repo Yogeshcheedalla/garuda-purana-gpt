@@ -406,7 +406,7 @@ async function ask(question) {
 
     // 4. passages retrieved but they do not answer it: say so, answer generally
     if (data.refused) {
-      await generalReply(question, answerLang, bestDense);
+      await generalReply(question, answerLang, bestDense, "model");
       return;
     }
     renderAnswer(data, passages, { dense: bestDense, keyword: bestKeyword });
@@ -500,9 +500,13 @@ async function assistantReply(type, question, lang) {
 
 /** Off-topic, or retrieved passages that do not answer: a general answer,
  *  clearly marked as not from the text, with no verses and no citations. */
-async function generalReply(question, lang, bestDense) {
+async function generalReply(question, lang, bestDense, cause = "threshold") {
   const scoreLine =
     bestDense == null ? "no scripture match" : "best scripture match " + bestDense.toFixed(2);
+  const why =
+    cause === "model"
+      ? "passages were retrieved but they do not answer this"
+      : "under the " + GROUNDING_THRESHOLD.toFixed(2) + " grounding threshold";
   try {
     const res = await fetch("/api/answer", {
       method: "POST",
@@ -513,7 +517,7 @@ async function generalReply(question, lang, bestDense) {
     if (!res.ok || !data.answer) throw new Error(data.error || "no answer");
     addBot(
       `<span class="tag general">general answer · not from the Purana</span>${paragraphs(data.answer)}` +
-        `<div class="trace">${scoreLine} · under the ${GROUNDING_THRESHOLD.toFixed(2)} grounding threshold · no verses cited · ${esc(data.provider || "model")}</div>`,
+        `<div class="trace">${scoreLine} · ${why} · no verses cited · ${esc(data.provider || "model")}</div>`,
       "general-msg"
     );
   } catch (err) {
